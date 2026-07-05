@@ -1,0 +1,70 @@
+{
+  "summary": {
+    "total": 2,
+    "pass": 0,
+    "warn": 1,
+    "fail": 1
+  },
+  "jobs": [
+    {
+      "name": "clickstream-daily-rollup",
+      "env": "prod",
+      "status": "fail",
+      "findings": [
+        {
+          "code": "DYNAMIC_ALLOCATION_REQUIRED",
+          "severity": "fail",
+          "message": "Batch job 'clickstream-daily-rollup' has dynamic_allocation disabled, but 'prod' requires it for batch jobs.",
+          "remediation": "Set spark.dynamic_allocation to true."
+        },
+        {
+          "code": "LOW_UTILIZATION",
+          "severity": "warn",
+          "message": "Average CPU utilization (28%) is below the review threshold (35%) for 'prod'; this job may be over-provisioned.",
+          "remediation": "Review sizing with the platform team; see potential_monthly_savings for a concrete rightsizing suggestion, if one was computed."
+        },
+        {
+          "code": "NON_PREFERRED_ARCHITECTURE",
+          "severity": "warn",
+          "message": "Instance type 'm6i.4xlarge' uses 'x86_64', but 'prod' prefers 'arm64' and a matching instance type exists.",
+          "remediation": "Switch cluster.instance_type to 'm7g.4xlarge' (same vcpu/memory, preferred architecture)."
+        },
+        {
+          "code": "REDUCE_WORKER_COUNT",
+          "severity": "warn",
+          "message": "Historical utilization (p95 CPU 46%, avg memory 42%) supports reducing workers from 20 to 15 without exceeding the 65% target utilization at either resource.",
+          "remediation": "Set cluster.workers to 15."
+        },
+        {
+          "code": "SWITCH_ARCHITECTURE",
+          "severity": "warn",
+          "message": "'m6i.4xlarge' ($0.768/hr) has a spec-equivalent alternative 'm7g.4xlarge' ($0.653/hr) on the preferred architecture 'arm64'.",
+          "remediation": "Switch cluster.instance_type to 'm7g.4xlarge'."
+        }
+      ],
+      "estimated_monthly_cost": 2304.0,
+      "potential_monthly_savings": 834.75
+    },
+    {
+      "name": "ads-events-stream",
+      "env": "prod",
+      "status": "warn",
+      "findings": [
+        {
+          "code": "NON_PREFERRED_ARCHITECTURE",
+          "severity": "warn",
+          "message": "Instance type 'm6i.2xlarge' uses 'x86_64', but 'prod' prefers 'arm64' and a matching instance type exists.",
+          "remediation": "Switch cluster.instance_type to 'm7g.2xlarge' (same vcpu/memory, preferred architecture)."
+        },
+        {
+          "code": "SWITCH_ARCHITECTURE",
+          "severity": "warn",
+          "message": "'m6i.2xlarge' ($0.384/hr) has a spec-equivalent alternative 'm7g.2xlarge' ($0.326/hr) on the preferred architecture 'arm64'.",
+          "remediation": "Switch cluster.instance_type to 'm7g.2xlarge'."
+        }
+      ],
+      "estimated_monthly_cost": 2242.56,
+      "potential_monthly_savings": 338.72
+    }
+  ]
+}
