@@ -7,7 +7,7 @@ Where the spec was silent, I made the following choices:
 - **Non-prod environments.** The sample policy only defines `prod`. **Decision:** a job whose `env` has no entry in `policies` gets its guardrail checks (architecture, executor limits, dynamic allocation) skipped entirely, and a single explicit `NO_POLICY_DEFINED` warn finding is emitted in their place - the job's evaluator-driven status is therefore capped at `warn`, never silently `pass` and never `fail` against a rule that was never written for it. Cost estimation still runs (it only needs the pricing catalog + usage data, not a policy), but rightsizing does not (it needs `policy.target_utilization` as its safety ceiling, which doesn't exist for an undefined environment). Rationale: applying `prod`'s rules to an environment they were never written for could wrongly block a job on a policy nobody intended for it; skipping the job with no trace would recreate exactly the "reviewers can't tell why a job was accepted" problem this tool exists to solve. Emitting a visible finding is the one option that is both safe and transparent.
 - **Pricing table is authoritative for architecture.** An instance type's architecture is a property of the type, so if a job's `architecture` field disagrees with the pricing table entry for its `instance_type`, the table wins. A mismatch is itself a finding.
 - **Missing-data behavior.** Usage data is never a hard block (see §2). If `runtime_hours_per_month` is absent, monthly cost cannot be computed and is emitted as `null`; if utilization figures are absent, cost still computes and only rightsizing is disabled. Defaults are never applied silently.
-- **Scaling model is linear** (utilization ∝ 1/workers) as a first-order approximation. See §3 for why this is safe given the conservative rounding and sub-1.0 target.
+- **Scaling model is parameterized by a coordination-overhead factor σ** read from the `PIPELINE_REVIEW_SIGMA` environment variable: effective capacity is `C(N) = N / (1 + σ(N−1))`. With σ = 0 (or the variable unset) this reduces exactly to the linear first-order approximation (utilization ∝ 1/workers); σ > 0 discounts each added worker for coordination overhead. See §3 for the model and why it is safe given the conservative rounding and sub-1.0 target.
 
 ## 2. Which violations block, and why
 
@@ -32,31 +32,37 @@ Blocking violations fall into three distinct justifications:
 
 ## 3. How rightsizing works
 
-**Model.** Work is treated as conserved and capacity as proportional to worker count, so utilization scales inversely with workers:
+**Model.** Work is treated as conserved and capacity as proportional to the *effective* capacity of the cluster, `C(N) = N / (1 + σ(N−1))`, measured in worker-equivalents. σ is the coordination-overhead factor (from the `PIPELINE_REVIEW_SIGMA` environment variable, 0 when unset): each added worker is discounted for coordination cost, so capacity asymptotes at 1/σ no matter how many workers are added. Utilization scales inversely with effective capacity:
 
 ```
-p95_new = p95_old × (workers_old / workers_new)
+p95_new = p95_old × C(workers_old) / C(workers_new)
 ```
 
-**Safe worker floor.** Requirement 5 forbids any change that pushes p95 above `target_utilization`. Solving `p95_old × (workers_old / workers_new) ≤ target` for the worker count gives a floor:
+With σ = 0, `C(N) = N` and this is exactly the linear model, `p95_new = p95_old × (workers_old / workers_new)`.
+
+**Safe worker floor.** Requirement 5 forbids any change that pushes p95 above `target_utilization`. The conserved demand in worker-equivalents is `p95_old × C(workers_old)`; a candidate count N is safe iff `C(N) ≥ K` where `K = p95_old × C(workers_old) / target`. Inverting C gives a closed form:
 
 ```
-workers_min = (p95_old × workers_old) / target
+workers_min = K × (1 − σ) / (1 − σK)        (valid while σK < 1)
 ```
 
-Worked example (clickstream-daily-rollup: p95 = 0.46, workers = 20, target = 0.65):
+If `σK ≥ 1` the target is unreachable at any worker count (C never exceeds 1/σ), so the floor falls back to the current count — no reduction is recommended. With σ = 0 the closed form collapses to the linear floor, `workers_min = (p95_old × workers_old) / target`.
+
+Worked example (clickstream-daily-rollup: p95 = 0.46, workers = 20, target = 0.65), first with σ = 0:
 
 ```
 workers_min = (0.46 × 20) / 0.65 ≈ 14.15  →  ceil to 15
 ```
 
-**Rounding is a safety decision, not formatting.** `workers_min` is a floor; 14 sits below it (p95 ≈ 0.657, over target) while 15 is safe (p95 ≈ 0.613). Always round **up** - toward more capacity, never less.
+And with σ = 0.3: `C(20) = 20/6.7 ≈ 2.985` worker-equivalents, `K = 0.46 × 2.985 / 0.65 ≈ 2.113`, so `workers_min = 2.113 × 0.7 / (1 − 0.634) ≈ 4.04 → ceil to 5`. The overhead model asserts that 20 workers deliver only ~3 workers' worth of capacity, so far fewer are needed to carry the same demand — high σ makes rightsizing markedly more aggressive, which is why σ is an explicit, report-visible input rather than a hidden constant.
+
+**Rounding is a safety decision, not formatting.** `workers_min` is a floor; in the σ = 0 example 14 sits below it (p95 ≈ 0.657, over target) while 15 is safe (p95 ≈ 0.613). Always round **up** - toward more capacity, never less.
 
 **Three guards against the model betraying us:**
 
 1. **Size on p95, not average.** Sizing clickstream on avg CPU (0.28) would suggest ~9 workers and drive p95 to ~1.02 - the job falls over at its peaks. p95 protects the peak.
 2. **Bind on the tightest resource.** Cutting workers raises memory utilization too. The safe count is `max(cpu_floor, memory_floor)`; whichever resource saturates first governs. For clickstream, CPU binds (0.613 > memory's ~0.56 at 15 workers), but only checking both reveals that.
-3. **`target_utilization < 1.0` is deliberate headroom.** The gap below 100% is the safety margin absorbing linearity error near saturation, spikes above p95, and growth. Rightsizing aims at this line, not the cliff edge.
+3. **`target_utilization < 1.0` is deliberate headroom.** The gap below 100% is the safety margin absorbing model error near saturation, spikes above p95, and growth. Rightsizing aims at this line, not the cliff edge.
 
 **Architecture swap - the second rightsizing lever.** Independently of the worker-count floor above, if the job's current instance type isn't already on `policy.preferred_architecture`, we look for a spec-equivalent instance type that is - same `vcpu` and `memory_gb`, different (cheaper) architecture, e.g. `m6i.4xlarge` (x86_64, 16 vcpu / 64 GB) → `m7g.4xlarge` (arm64, 16 vcpu / 64 GB). This reuses the exact same "equivalent instance" lookup that decides whether the `NON_PREFERRED_ARCHITECTURE` warning fires at all (§2's warn tier) - both ask the identical question, "does a compatible preferred-architecture alternative exist?" - so the two checks can never disagree with each other.
 
@@ -66,7 +72,7 @@ workers_min = (0.46 × 20) / 0.65 ≈ 14.15  →  ceil to 15
 
 ## 4. Kept simple for the timebox
 
-- Linear scaling assumption breaks down near saturation and ignores coordination overhead.
+- σ is a single global knob, not per-job: coordination overhead really varies with each job's shuffle and synchronization profile, but calibrating a per-job σ needs data we don't have. σ = 0 (linear) also still ignores saturation effects entirely.
 - Only CPU and memory considered; no IO, network, or shuffle constraints.
 - Non-prod environments get no guardrail policy of their own - only the transparency finding described in §1, never real checks. Per-environment policies are real future work, not a stand-in for a rule we forgot to write.
 - Flat, single-region pricing.
@@ -76,7 +82,7 @@ workers_min = (0.46 × 20) / 0.65 ≈ 14.15  →  ceil to 15
 ## 5. What I would add next
 
 - Split the single "missing usage" warn into `MISSING_RUNTIME` and `MISSING_UTILIZATION` codes, since they degrade different capabilities (cost vs. rightsizing).
-- Non-linear scaling model with overhead terms.
+- Per-job σ calibrated from observed scaling behavior, instead of one global environment-variable value.
 - Per-environment policies rather than prod-only.
 - Freshness/representativeness checks on usage data before trusting it for rightsizing.
 - Fuzzy/nearest-match equivalent-instance search (see §4) instead of requiring an exact vcpu/memory match.

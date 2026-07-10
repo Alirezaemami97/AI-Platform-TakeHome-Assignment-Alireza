@@ -38,6 +38,27 @@ python -m pipeline_review examples/jobs.yaml examples/policy.yaml \
   an input file is missing, unparsable, or missing a required field. Error
   messages go to stderr.
 
+### Scaling model (`PIPELINE_REVIEW_SIGMA`)
+
+Rightsizing projects utilization under the capacity model
+`C(N) = N / (1 + σ(N−1))`, where σ is a coordination-overhead factor read
+from the `PIPELINE_REVIEW_SIGMA` environment variable (see DESIGN.md §3
+for the math):
+
+- Unset or `0` → linear scaling (`C(N) = N`), the original first-order model.
+- `0 < σ ≤ 1` → each added worker is discounted for coordination overhead;
+  higher σ produces more aggressive worker-count reductions.
+- Values outside `0.0–1.0` or non-numeric values exit `1` with an error.
+
+The value used is echoed into the report under `"scaling_model"` so
+reviewers can always see which model produced the numbers.
+
+```bash
+# e.g. 30% coordination overhead
+PIPELINE_REVIEW_SIGMA=0.3 python -m pipeline_review examples/jobs.yaml \
+    examples/policy.yaml --usage examples/usage.json --out report.json
+```
+
 An example input/output pair, taken directly from the assignment's sample
 data, lives in [`examples/`](examples/):
 

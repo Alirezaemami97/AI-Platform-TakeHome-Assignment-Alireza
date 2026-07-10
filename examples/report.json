@@ -5,6 +5,9 @@
     "warn": 1,
     "fail": 1
   },
+  "scaling_model": {
+    "sigma": 0.0
+  },
   "jobs": [
     {
       "name": "clickstream-daily-rollup",
