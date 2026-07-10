@@ -7,7 +7,18 @@ and failures show a normal traceback.
 
 import json
 
-from pipeline_review.cli import main
+import pytest
+
+from pipeline_review.cli import SIGMA_ENV_VAR, main
+
+
+@pytest.fixture(autouse=True)
+def _clear_sigma_env(monkeypatch):
+    """Keep these tests hermetic: the machine running them may have
+    PIPELINE_REVIEW_SIGMA set (it changes rightsizing numbers). Tests
+    that want it set it explicitly via monkeypatch.
+    """
+    monkeypatch.delenv(SIGMA_ENV_VAR, raising=False)
 
 JOBS_YAML = """
 jobs:
@@ -105,10 +116,67 @@ def test_end_to_end_produces_expected_report(tmp_path):
     assert exit_code == 0
     report = json.loads(out_path.read_text())
     assert report["summary"] == {"total": 1, "pass": 0, "warn": 0, "fail": 1}
+    assert report["scaling_model"] == {"sigma": 0.0}
     job = report["jobs"][0]
     assert job["status"] == "fail"  # dynamic_allocation disabled for a batch job
     assert job["estimated_monthly_cost"] == 2304.00
     assert job["potential_monthly_savings"] == 834.75
+
+
+def _run_main(tmp_path):
+    """Run main() against the standard fixture files; return (exit_code,
+    out_path).
+    """
+    jobs_path, policy_path, usage_path = _write_inputs(tmp_path)
+    out_path = tmp_path / "report.json"
+    exit_code = main(
+        [
+            str(jobs_path),
+            str(policy_path),
+            "--usage",
+            str(usage_path),
+            "--out",
+            str(out_path),
+        ]
+    )
+    return exit_code, out_path
+
+
+def test_sigma_env_zero_matches_unset(tmp_path, monkeypatch):
+    monkeypatch.setenv(SIGMA_ENV_VAR, "0")
+    exit_code, out_path = _run_main(tmp_path)
+    assert exit_code == 0
+    report = json.loads(out_path.read_text())
+    # Same linear-model numbers as test_end_to_end_produces_expected_report.
+    assert report["scaling_model"] == {"sigma": 0.0}
+    assert report["jobs"][0]["potential_monthly_savings"] == 834.75
+
+
+def test_sigma_env_changes_rightsizing(tmp_path, monkeypatch):
+    # sigma=0.3: workers_min drops from 15 to 5 (see test_cost.py's
+    # sigma worked example), so proposed = 0.653 * 5 * 150 = 489.75
+    # against the same 2304.00 current cost.
+    monkeypatch.setenv(SIGMA_ENV_VAR, "0.3")
+    exit_code, out_path = _run_main(tmp_path)
+    assert exit_code == 0
+    report = json.loads(out_path.read_text())
+    assert report["scaling_model"] == {"sigma": 0.3}
+    assert report["jobs"][0]["estimated_monthly_cost"] == 2304.00
+    assert report["jobs"][0]["potential_monthly_savings"] == 1814.25
+
+
+def test_sigma_env_non_numeric_exits_nonzero(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv(SIGMA_ENV_VAR, "not-a-number")
+    exit_code, _ = _run_main(tmp_path)
+    assert exit_code == 1
+    assert SIGMA_ENV_VAR in capsys.readouterr().err
+
+
+def test_sigma_env_out_of_range_exits_nonzero(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv(SIGMA_ENV_VAR, "1.5")
+    exit_code, _ = _run_main(tmp_path)
+    assert exit_code == 1
+    assert "between 0.0 and 1.0" in capsys.readouterr().err
 
 
 def test_missing_jobs_file_exits_nonzero_with_message(tmp_path, capsys):

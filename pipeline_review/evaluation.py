@@ -256,6 +256,38 @@ def evaluate_job_policy(
 
 # COST & RIGHTSIZING for requirements 4-5:
 
+def effective_capacity(workers: int, sigma: float) -> float:
+    """C(N) = N / (1 + sigma*(N-1)): the effective capacity of N workers,
+    in worker-equivalents. sigma=0 gives C(N)=N (the linear model);
+    sigma>0 discounts each added worker for coordination overhead, so
+    capacity asymptotes at 1/sigma no matter how many workers are added.
+    """
+    return workers / (1 + sigma * (workers - 1))
+
+
+def worker_floor(
+    utilization: float, workers_old: int, target: float, sigma: float
+) -> int:
+    """Smallest worker count whose projected utilization stays at or
+    below `target` under the C(N) capacity model.
+
+    Observed demand in worker-equivalents is utilization * C(workers_old)
+    (work is conserved); a candidate count N is safe iff C(N) >= demand /
+    target. Inverting C gives the closed form below. With sigma=0 this
+    reduces exactly to ceil(utilization * workers_old / target), the
+    linear model. When sigma * required >= 1 the target is unreachable at
+    any count (C(N) never exceeds 1/sigma), so the current count is
+    returned unchanged; the caller's "never recommend more workers" clamp
+    keeps that safe.
+    """
+    required = utilization * effective_capacity(workers_old, sigma) / target
+    if sigma * required >= 1:
+        return workers_old
+    # ceil can come out as 0 (zero utilization, or sigma=1 where every
+    # count has capacity 1); a cluster still needs at least one worker.
+    return max(ceil(required * (1 - sigma) / (1 - sigma * required)), 1)
+
+
 @dataclass(frozen=True)
 class CostResult:
     """Cost and rightsizing results for one job."""
@@ -266,10 +298,15 @@ class CostResult:
 
 
 def evaluate_job_cost(
-    job: Job, policy_doc: PolicyDocument, usage_record: Optional[UsageRecord]
+    job: Job,
+    policy_doc: PolicyDocument,
+    usage_record: Optional[UsageRecord],
+    sigma: float = 0.0,
 ) -> CostResult:
     """Compute a job's estimated monthly cost and, if possible, a combined
-    rightsizing recommendation with its savings.
+    rightsizing recommendation with its savings. `sigma` is the parallel
+    coordination-overhead factor of the C(N) scaling model (see
+    worker_floor); 0.0 means linear scaling.
     """
     pricing_entry = policy_doc.pricing.get(job.cluster.instance_type)
     if pricing_entry is None:
@@ -305,12 +342,17 @@ def evaluate_job_cost(
         target = policy.target_utilization
 
         # Worker-count floor: smallest count that keeps utilization at or
-        # below target, sized on p95 CPU to stay safe at peak. usage.json
-        # has no p95 for memory, so the memory floor scales the average
-        # (see DESIGN.md §4). The larger floor binds, since cutting
-        # workers raises utilization of every resource.
-        cpu_floor = ceil(usage_record.p95_cpu_utilization * workers_old / target)
-        mem_floor = ceil(usage_record.avg_memory_utilization * workers_old / target)
+        # below target under the C(N) scaling model, sized on p95 CPU to
+        # stay safe at peak. usage.json has no p95 for memory, so the
+        # memory floor scales the average (see DESIGN.md §4). The larger
+        # floor binds, since cutting workers raises utilization of every
+        # resource.
+        cpu_floor = worker_floor(
+            usage_record.p95_cpu_utilization, workers_old, target, sigma
+        )
+        mem_floor = worker_floor(
+            usage_record.avg_memory_utilization, workers_old, target, sigma
+        )
         workers_min = max(cpu_floor, mem_floor, 1)
         workers_min = min(workers_min, workers_old)  # never recommend more workers
 

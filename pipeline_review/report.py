@@ -24,13 +24,13 @@ def derive_status(findings: list) -> str:
 
 
 def build_job_report(
-    job: Job, policy_doc: PolicyDocument, usage_doc: dict
+    job: Job, policy_doc: PolicyDocument, usage_doc: dict, sigma: float = 0.0
 ) -> JobReport:
     """Evaluate one job end-to-end: guardrails + cost, combined."""
     usage_record = usage_doc.get(job.name)
 
     policy_findings = evaluate_job_policy(job, policy_doc, usage_record)
-    cost_result = evaluate_job_cost(job, policy_doc, usage_record)
+    cost_result = evaluate_job_cost(job, policy_doc, usage_record, sigma=sigma)
 
     all_findings = policy_findings + cost_result.findings
     all_findings.sort(key=_finding_sort_key)
@@ -67,11 +67,17 @@ def _job_report_to_dict(job_report: JobReport) -> dict:
     }
 
 
-def generate_report(jobs: list, policy_doc: PolicyDocument, usage_doc: dict) -> dict:
+def generate_report(
+    jobs: list, policy_doc: PolicyDocument, usage_doc: dict, sigma: float = 0.0
+) -> dict:
     """Build the full report dict, ready for `json.dump`. Jobs keep their
-    input order; only findings within a job are sorted.
+    input order; only findings within a job are sorted. `sigma` is the
+    scaling-model overhead factor (0.0 = linear) and is echoed into the
+    report so reviewers can see which model produced the numbers.
     """
-    job_reports = [build_job_report(job, policy_doc, usage_doc) for job in jobs]
+    job_reports = [
+        build_job_report(job, policy_doc, usage_doc, sigma=sigma) for job in jobs
+    ]
 
     summary = {"total": len(job_reports), "pass": 0, "warn": 0, "fail": 0}
     for jr in job_reports:
@@ -79,5 +85,6 @@ def generate_report(jobs: list, policy_doc: PolicyDocument, usage_doc: dict) -> 
 
     return {
         "summary": summary,
+        "scaling_model": {"sigma": sigma},
         "jobs": [_job_report_to_dict(jr) for jr in job_reports],
     }

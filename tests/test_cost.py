@@ -5,7 +5,11 @@ sample jobs so the expected numbers can be checked by hand against
 DESIGN.md §3's worked examples.
 """
 
-from pipeline_review.evaluation import evaluate_job_cost
+from pipeline_review.evaluation import (
+    effective_capacity,
+    evaluate_job_cost,
+    worker_floor,
+)
 from pipeline_review.models import REDUCE_WORKER_COUNT, SWITCH_ARCHITECTURE, PolicyDocument
 
 
@@ -193,3 +197,100 @@ def test_rightsizing_never_recommends_increasing_workers(
     )
     result = evaluate_job_cost(job, policy_doc, usage)
     assert REDUCE_WORKER_COUNT not in codes(result.findings)
+
+
+# ---------------------------------------------------------------------
+# Parallelism model C(N) = N / (1 + sigma*(N-1)): sigma=0 must reproduce
+# the linear model exactly; sigma>0 discounts added workers.
+# ---------------------------------------------------------------------
+
+
+def test_sigma_zero_matches_linear_model_exactly(
+    job_factory, policy_doc, usage_factory
+):
+    # Same inputs as the DESIGN.md worked example; an explicit sigma=0.0
+    # must give byte-identical results to the default (linear) path.
+    job = job_factory(instance_type="m6i.4xlarge", architecture="x86_64", workers=20)
+    usage = usage_factory(
+        avg_cpu_utilization=0.28,
+        p95_cpu_utilization=0.46,
+        avg_memory_utilization=0.42,
+        runtime_hours_per_month=150,
+    )
+    linear = evaluate_job_cost(job, policy_doc, usage)
+    explicit = evaluate_job_cost(job, policy_doc, usage, sigma=0.0)
+    assert explicit == linear
+    assert explicit.potential_monthly_savings == 834.75
+
+
+def test_sigma_worked_example_clickstream(job_factory, policy_doc, usage_factory):
+    """The clickstream worked example under sigma=0.3.
+
+    C(20) = 20 / (1 + 0.3*19) = 20/6.7 ~= 2.985 worker-equivalents, so the
+    conserved demand is 0.46 * C(20) ~= 1.373 and the required capacity is
+    K = 1.373 / 0.65 ~= 2.113. Inverting C: N >= K(1-s)/(1-sK) ~= 4.04, so
+    workers_min = 5 (vs. 15 under the linear model). Boundary check:
+    C(4) ~= 2.105 < K <= C(5) ~= 2.273.
+
+    Combined with the architecture swap:
+        current  = 0.768 * 20 * 150 = 2304.00
+        proposed = 0.653 *  5 * 150 =  489.75
+        savings  = 1814.25
+    """
+    assert effective_capacity(4, 0.3) < 2.113 < effective_capacity(5, 0.3)
+    assert worker_floor(0.46, 20, 0.65, 0.3) == 5
+
+    job = job_factory(instance_type="m6i.4xlarge", architecture="x86_64", workers=20)
+    usage = usage_factory(
+        avg_cpu_utilization=0.28,
+        p95_cpu_utilization=0.46,
+        avg_memory_utilization=0.42,
+        runtime_hours_per_month=150,
+    )
+    result = evaluate_job_cost(job, policy_doc, usage, sigma=0.3)
+
+    assert result.estimated_monthly_cost == 2304.00
+    assert result.potential_monthly_savings == 1814.25
+    reduce_finding = next(f for f in result.findings if f.code == REDUCE_WORKER_COUNT)
+    assert "5" in reduce_finding.remediation
+
+
+def test_sigma_target_unreachable_keeps_current_workers(
+    job_factory, policy_doc, usage_factory
+):
+    # With sigma=0.3, C(N) never exceeds 1/0.3 ~= 3.33 worker-equivalents.
+    # p95=0.78 at 20 workers needs K = 0.78 * C(20) / 0.65 ~= 3.58 > 3.33,
+    # so no worker count can reach the target: the floor must fall back to
+    # the current count and no reduction may be recommended.
+    assert worker_floor(0.78, 20, 0.65, 0.3) == 20
+
+    job = job_factory(instance_type="m7g.4xlarge", architecture="arm64", workers=20)
+    usage = usage_factory(
+        p95_cpu_utilization=0.78,
+        avg_memory_utilization=0.78,
+        runtime_hours_per_month=730,
+    )
+    result = evaluate_job_cost(job, policy_doc, usage, sigma=0.3)
+    assert REDUCE_WORKER_COUNT not in codes(result.findings)
+
+
+def test_sigma_memory_can_still_bind(job_factory, policy_doc, usage_factory):
+    # Same shape as the linear memory-binding test, under sigma=0.3:
+    #   cpu floor: K = 0.20 * C(20) / 0.65 ~= 0.918 -> floor 1
+    #   mem floor: K = 0.60 * C(20) / 0.65 ~= 2.755 -> ceil(11.13) = 12
+    # workers_min must be 12 — the memory floor also goes through C(N).
+    job = job_factory(instance_type="m7g.4xlarge", architecture="arm64", workers=20)
+    usage = usage_factory(
+        p95_cpu_utilization=0.20, avg_memory_utilization=0.60, runtime_hours_per_month=100
+    )
+    result = evaluate_job_cost(job, policy_doc, usage, sigma=0.3)
+    reduce_finding = next(f for f in result.findings if f.code == REDUCE_WORKER_COUNT)
+    assert "12" in reduce_finding.remediation
+
+
+def test_single_worker_is_sigma_invariant():
+    # C(1) = 1 for every sigma: one worker has no coordination overhead,
+    # and a job already at one worker can never be reduced further.
+    for sigma in (0.0, 0.3, 1.0):
+        assert effective_capacity(1, sigma) == 1.0
+        assert worker_floor(0.30, 1, 0.65, sigma) == 1

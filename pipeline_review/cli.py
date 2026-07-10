@@ -5,15 +5,42 @@ required fields) into a short stderr message + exit code 1.
 
     python -m pipeline_review path/to/jobs.yaml path/to/policy.yaml \\
         --usage path/to/usage.json --out report.json
+
+The PIPELINE_REVIEW_SIGMA environment variable sets the scaling model's
+coordination-overhead factor (0.0..1.0); unset or 0 means linear scaling.
 """
 
 import argparse
 import json
+import os
 import sys
 import yaml
 
 from pipeline_review.loaders import load_jobs, load_policy, load_usage
 from pipeline_review.report import generate_report
+
+SIGMA_ENV_VAR = "PIPELINE_REVIEW_SIGMA"
+
+
+def read_sigma_from_env() -> float:
+    """Read and validate the scaling-overhead factor from the environment.
+    Unset means 0.0 (linear). Raises ValueError with a user-facing message
+    on a non-numeric or out-of-range value.
+    """
+    raw = os.environ.get(SIGMA_ENV_VAR)
+    if raw is None or raw.strip() == "":
+        return 0.0
+    try:
+        sigma = float(raw)
+    except ValueError:
+        raise ValueError(
+            f"{SIGMA_ENV_VAR} must be a number, got {raw!r}"
+        ) from None
+    if not 0.0 <= sigma <= 1.0:
+        raise ValueError(
+            f"{SIGMA_ENV_VAR} must be between 0.0 and 1.0, got {raw!r}"
+        )
+    return sigma
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -61,6 +88,12 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        sigma = read_sigma_from_env()
+    except ValueError as exc:
+        print(f"pipeline_review: {exc}", file=sys.stderr)
+        return 1
+
+    try:
         jobs = load_jobs(args.jobs_path)
         policy_doc = load_policy(args.policy_path)
         usage_doc = load_usage(args.usage_path)
@@ -81,7 +114,7 @@ def main(argv=None) -> int:
         )
         return 1
 
-    report = generate_report(jobs, policy_doc, usage_doc)
+    report = generate_report(jobs, policy_doc, usage_doc, sigma=sigma)
 
     with open(args.out_path, "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2)
